@@ -1,139 +1,45 @@
-# RotaCerta: A Real-Time Copilot for Rideshare Drivers
+# RotaCerta
 
-> **Case study.** The source code is private. This page covers the problem, the architecture and the engineering
-> decisions. Demo and code walkthrough available on request.
+An Android app that helps rideshare drivers decide fast if a ride offer is worth it. The code is private, so this page is only a write-up of what it does and what I learned building it.
 
 ![Offer cards](images/cards.png)
 
-## The problem
+## Why I built it
 
-In Brazil, rideshare drivers get an offer from Uber, 99 or inDrive and have **about 10 seconds** to accept or decline.
-The offer shows a price, a distance and a time, but not what the driver actually cares about:
+In Brazil, when an offer from Uber, 99 or inDrive shows up, the driver has about 10 seconds to accept or decline. The screen shows a price, a distance and a time. It doesn't show what the driver really wants to know: how much per km, how much per hour, what is left after fuel and car costs, and if the ride takes you closer to home or farther away. Doing this math while driving is not safe, so people end up taking bad rides and skipping good ones.
 
-- How much do I earn **per km** and **per hour**?
-- What's my **profit** after fuel and car costs?
-- Does this ride take me **closer to or farther from home**?
+## What it does
 
-Doing that math while driving is unsafe and too slow. Drivers end up accepting bad rides or declining good ones.
+RotaCerta reads the offer from the screen and puts a small card on top of the rideshare app in less than a second. Green is good, yellow is average, red is bad, based on goals the driver sets. After the driver accepts, it follows the ride (pickup, trip, finished or cancelled), compares its totals with the earnings counter in the platform's own app, and builds daily and monthly reports with an Excel export.
 
-## The solution
+It only reads and shows information. It never taps, accepts or declines anything inside the other apps.
 
-RotaCerta is an Android app that **reads each offer from the screen as it arrives** and shows a color-coded card on top
-of the rideshare app in under a second:
+## How it works
 
-🟢 good · 🟡 average · 🔴 bad, based on the driver's own goals.
+Everything runs on the phone. I read the screen text with an Android accessibility service. Some apps hide their text from it, so in that case I capture the screen and run OCR (ML Kit, with Tesseract as backup). A parser turns the text into price, distance and time, then checks the result against the R$/km value that the platform already shows. If they don't match, the card says "checking" and the screen is read again.
 
-It also tracks completed rides (pickup → trip → completed / cancelled), checks its numbers against the platform's own
-earnings counter, and builds daily and monthly reports with profit, hourly earnings and Excel export.
+There is also a small Python backend on a Linux VPS (systemd and Caddy) that collects public information about events and venues in the city. The only network traffic from the app is to this backend, over HTTPS.
 
-**One design rule:** the app **only reads and informs**. It never taps, accepts or declines anything inside the
-rideshare apps.
+## The hard parts
 
-## Architecture
+**Screens I don't control.** The apps change their layout without warning. My test set also has screens that look like offers but are not, because showing a card on the wrong screen is worse than showing nothing.
 
-```
-┌──────────────────────── Android device (all processing on-device) ─────────────────────────┐
-│                                                                                            │
-│  Uber / 99 / inDrive screen                                                                │
-│        │                                                                                   │
-│        ├──► Accessibility Service ──► text nodes ─┐                                       │
-│        │                                          ├──► OfferParser ──► Validation ──► Card │
-│        └──► Screen capture ──► OCR ──────────────┘    (multi-app)     (cross-check   overlay│
-│                     (ML Kit on-device;                                  vs. platform's      │
-│                      Tesseract fallback)                                 own R$/km)         │
-│                                                                                            │
-│  TripTracker (GPS + screen state machine) ──► SQLite ──► Day / Month reports ──► .xlsx     │
-│  IBGE census neighborhood gazetteer (embedded) ──► "closer to / farther from home"         │
-└────────────────────────────────────────────────────────────────────────────────────────────┘
-                     │ HTTPS only (events & venues; anonymous data only with consent)
-                     ▼
-        Python backend on a Linux VPS (systemd + Caddy, automatic TLS)
-        Scrapes and normalizes city events, venues and hotels from many public sources
-```
+**The money has to add up.** Drivers only trust the app if the daily total matches what the platform pays. The trip tracking has to handle stops, cancellations, queued rides and the app restarting in the middle of a ride. I have tests that check that the same day shows the same numbers on every screen and in the Excel file.
 
-## Hard engineering problems
+**Privacy.** Nothing leaves the phone except what goes to my own backend. OCR analytics are off, and the release script fails if a build has cleartext traffic or permissions I didn't expect. Test data uses made-up names and addresses.
 
-### 1. Reading screens you don't control
-Rideshare apps change their layouts without notice, and some hide their text from accessibility services.
-- **Two input channels**: accessibility text when available, **on-device OCR** when it's hidden.
-- **Self-validation**: the parsed price is cross-checked against the platform's own "R$ X/km" estimate. Inconsistent
-  readings are marked *"checking"* and re-read before the card is shown.
-- **Negative cases matter**: the test corpus includes screens that look like offers but **are not**, so the parser
-  never shows a card for them.
+## Testing
 
-### 2. Getting money right
-Drivers trust the app only if its daily total matches what the platform pays.
-- A trip state machine handles stops, ride queues across apps, cancellations and app restarts.
-- Totals are **reconciled** against the platform's "TODAY" earnings counter and earnings history.
-- **Invariant tests** guarantee that the same day shows the same numbers on every screen and in the Excel export.
+Every bug found in real use becomes a failing test first. A real screen goes into the folder of offers, or a real day goes into the folder of full days, and only then I fix it.
 
-### 3. Privacy by design
-- All reading and math run **on the device**. The network is used only for the project's own HTTPS backend.
-- OCR analytics are disabled. A release gate blocks any build with cleartext traffic or unexpected permissions.
-- Test fixtures use fictitious passenger names and addresses.
+Right now: 2,000+ Java tests, 260+ Python tests, 160+ real offer screens as fixtures (including screens that are not offers), and 85+ full days replayed from start to end. It is tested on Android 8 to 16. The app has about 33k lines of Java, plus the backend. I'm at version 1.59.
 
-## Quality: reality-driven testing
+CI runs on GitHub Actions. A release script runs all the checks (forbidden files, tests, fuzzing with four seeds, backend tests, APK check), and a git hook refuses to push any commit that didn't pass it.
 
-| Metric | Value |
-|---|---|
-| Automated tests (Java) | **2,000+** (`@Test`) |
-| Backend tests (Python) | **260+** |
-| Real offer screens as fixtures | **160+** (including non-offer screens) |
-| Full working days replayed end to end | **85+** |
-| Android versions in the test matrix | 8 → 16 (API 26–36) |
-| Production code | ~33k lines of Java, plus a Python backend |
+## How I build it
 
-- **Every production bug becomes a failing test first**: a real screen goes into `offers/`, or a real day goes into
-  `dias/`. Only then is it fixed.
-- **Fuzz testing** with fixed seeds across the parser, detector and trip tracker.
-- **Visual and accessibility tests**: automatic screenshots at 360/412 dp, touch targets ≥ 48 dp, no clipped text.
-- **Field audits**: offers exported from real use are re-read and compared with screenshots, and every mismatch
-  becomes a new test case.
+I build it with AI coding agents, and I'm the one coordinating them. One writes tests from real usage before the code exists, one implements, one reviews (never the same one that wrote the code), one looks at screenshots of every UI change, and one runs the release checks. Hooks enforce the rules, so an agent can't push unreviewed code or skip the tests. I keep short notes for each area (offers and OCR, trips, places, reports, UI, server) and the agents read them before touching that area.
 
-## Delivery: CI/CD with hard quality gates
+## Stack
 
-- GitHub Actions: unit, integration (Robolectric) and end-to-end OCR tests, plus a parallel matrix across Android
-  versions.
-- An **APK verifier** blocks releases missing OCR assets, with wrong permissions, with non-HTTPS traffic or with
-  analytics enabled.
-- A **release gate script** (forbidden files → tests → fuzz with 4 seeds → backend → verified APK) must pass, and a
-  git push hook **blocks pushing any commit the gate didn't approve**.
-- Signed, reproducible releases, so every new APK installs over the previous one and keeps user data.
-- Cost-aware CI: path filters, concurrency cancellation and manual-only heavy workflows to stay within a free quota.
-
-## AI-native development workflow
-
-RotaCerta is built by **a team of AI coding agents that I coordinate**. Each agent has a defined role, model and
-guardrails:
-
-| Role | Responsibility |
-|---|---|
-| **Acceptance** | Writes real-usage tests *before* implementation, without reading the code |
-| **Implementer** | Builds the feature or fix against those tests |
-| **Specialist** | Root-causes hard bugs (OCR, reconciliation) and does final review |
-| **Reviewer** | Independent review (never the author), answers APPROVED / RETURN with file:line |
-| **Designer** | Reviews every new or changed screen from generated screenshots |
-| **Release** | Runs the gate and only says RELEASED when review and design approved |
-
-- **Cost-aware routing**: mechanical work goes to the cheapest model, hard problems to the strongest.
-- **Domain knowledge as code**: 7 area-specific skill files (offers/OCR, trips, places, reports, UI, video, server)
-  are the source of truth that every agent loads before touching that area.
-- **Guardrails, not trust**: hooks enforce the release gate. Agents cannot push unreviewed code, force-push or skip
-  tests.
-
-This is the same skill set forward-deployed AI work needs: turning a fuzzy real-world problem into specs, tests and
-guardrails that let AI systems deliver reliably.
-
-## Outcomes
-
-<!-- TODO: fill in with real numbers. Examples: -->
-- In daily use by **[N] drivers** in São Paulo, **[N] versions** shipped (currently v1.59).
-- Offer reading accuracy: **[X]%** on audited real offers.
-- Daily totals match the platform's earnings within **R$ [X]** on **[X]%** of days.
-
-## Tech stack
-
-`Java` `Android` `Accessibility Services` `ML Kit OCR` `Tesseract` `SQLite` `GPS` ·
-`Python` `systemd` `Caddy` `Linux VPS` ·
-`JUnit` `Robolectric` `JaCoCo` `Fuzz testing` · `GitHub Actions` ·
-`Claude Code` `multi-agent workflows` `hooks & skills`
+Java, Android, Accessibility Services, ML Kit, Tesseract, SQLite, Python, systemd, Caddy, JUnit, Robolectric, GitHub Actions, Claude Code.
